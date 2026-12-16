@@ -4,6 +4,7 @@ import os
 import re
 from datetime import datetime, date, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 import dateparser
@@ -37,7 +38,12 @@ if not ADMIN_ID_RAW.isdigit():
     raise RuntimeError("ADMIN_ID is not set or not a number. Put it into environment variables.")
 ADMIN_ID = int(ADMIN_ID_RAW)
 
-DB_PATH = os.getenv("DB_PATH", "bot.db")
+DB_PATH = os.getenv("DB_PATH", "data/bot.db")
+_db_dir = os.path.dirname(DB_PATH)
+if _db_dir:
+    os.makedirs(_db_dir, exist_ok=True)
+
+TZ = ZoneInfo("Europe/Samara")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,10 +52,33 @@ logging.basicConfig(
 logger = logging.getLogger("tg_personal_bot")
 
 router = Router()
-scheduler = AsyncIOScheduler(timezone="UTC")
+scheduler = AsyncIOScheduler(timezone=TZ)
 
 
 # -------------------- HELPERS: ACCESS & UI --------------------
+RUS_NUMBER_WORDS = {
+    "одну": "1",
+    "один": "1",
+    "одно": "1",
+    "две": "2",
+    "два": "2",
+    "три": "3",
+    "четыре": "4",
+    "пять": "5",
+    "десять": "10",
+    "пятнадцать": "15",
+    "двадцать": "20",
+    "тридцать": "30",
+}
+
+
+def normalize_russian_numerals(text: str) -> str:
+    s = text
+    # special phrases first
+    s = re.sub(r"\bполчаса\b", "30 минут", s, flags=re.IGNORECASE)
+    for word, num in RUS_NUMBER_WORDS.items():
+        s = re.sub(rf"\b{re.escape(word)}\b", num, s, flags=re.IGNORECASE)
+    return s
 def is_admin(user_id: int) -> bool:
     return user_id == ADMIN_ID
 
@@ -299,16 +328,22 @@ def schedule_reminder_job(reminder_id: int, run_at: datetime):
 async def load_pending_reminders():
     if DB is None:
         return
-    now = datetime.utcnow()
+    now = now_local()
     cur = await DB.execute(
         "SELECT id, run_at, is_sent FROM reminders WHERE is_sent = 0"
     )
     rows = await cur.fetchall()
     for r in rows:
-        run_at = datetime.fromisoformat(r["run_at"])
+        run_at_raw = str(r["run_at"])
+        try:
+            run_at = datetime.fromisoformat(run_at_raw)
+        except Exception:
+            continue
+        # Normalize naive datetimes to TZ for safety
+        if run_at.tzinfo is None:
+            run_at = run_at.replace(tzinfo=TZ)
         if run_at <= now:
-            # fire soon
-            schedule_reminder_job(int(r["id"]), datetime.utcnow() + timedelta(seconds=2))
+            schedule_reminder_job(int(r["id"]), now + timedelta(seconds=2))
         else:
             schedule_reminder_job(int(r["id"]), run_at)
 
@@ -333,7 +368,7 @@ async def render_finance_home() -> tuple[str, InlineKeyboardMarkup]:
 async def render_finance_summary(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     if DB is None:
         return "Ошибка БД.", back_kb("finance")
-    today = date.today()
+    today = now_local().date()
     month_start = today.replace(day=1).isoformat()
     cur = await DB.execute(
         "SELECT category, SUM(amount) as s FROM expenses WHERE user_id = ? AND date(created_at) >= date(?) GROUP BY category ORDER BY s DESC",
@@ -615,7 +650,7 @@ async def finance_add_receive(message: Message, state: FSMContext):
 
     cur = await DB.execute(
         "INSERT INTO expenses (user_id, amount, category, note, created_at) VALUES (?, ?, ?, ?, ?)",
-        (message.from_user.id, amount, category, note, datetime.utcnow().isoformat()),
+        (message.from_user.id, amount, category, note, now_local_iso()),
     )
     await DB.commit()
     exp_id = cur.lastrowid
@@ -682,7 +717,7 @@ async def habits_add_receive(message: Message, state: FSMContext):
         return
     await DB.execute(
         "INSERT INTO habits (user_id, name, created_at) VALUES (?, ?, ?)",
-        (message.from_user.id, name, datetime.utcnow().isoformat()),
+        (message.from_user.id, name, now_local_iso()),
     )
     await DB.commit()
     text, kb = short_card("Привычка добавлена", [f"Название: <b>{escape_html(name)}</b>"])
@@ -761,7 +796,7 @@ async def notes_add_receive(message: Message, state: FSMContext):
         return
     cur = await DB.execute(
         "INSERT INTO notes (user_id, text, created_at) VALUES (?, ?, ?)",
-        (message.from_user.id, text_note, datetime.utcnow().isoformat()),
+        (message.from_user.id, text_note, now_local_iso()),
     )
     await DB.commit()
     note_id = cur.lastrowid
@@ -816,11 +851,13 @@ async def remind_add_receive(message: Message, state: FSMContext):
         return
 
     # Try to parse datetime from text
+    normalized = normalize_russian_numerals(raw)
     parsed = dateparser.parse(
-        raw,
+        normalized,
         settings={
             "PREFER_DATES_FROM": "future",
-            "RETURN_AS_TIMEZONE_AWARE": False,
+            "TIMEZONE": "Europe/Samara",
+            "RETURN_AS_TIMEZONE_AWARE": True,
         },
     )
     if not parsed:
@@ -830,23 +867,20 @@ async def remind_add_receive(message: Message, state: FSMContext):
         )
         return
 
-    # Extract reminder text: remove the parsed time expression roughly by using original minus detected phrase is hard;
-    # simpler: if user wrote "напомни ...", keep as is but store full raw as text; also fine.
     reminder_text = raw
-    # Clean a common prefix
     low = raw.lower()
     if low.startswith("напомни"):
-        # keep full raw for clarity
         reminder_text = raw
 
-    now = datetime.utcnow()
-    if parsed <= now:
-        await message.answer("Время должно быть в будущем (UTC). Попробуй ещё раз.", parse_mode=ParseMode.HTML)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=TZ)
+    if parsed <= now_local():
+        await message.answer("Время должно быть в будущем. Попробуй ещё раз.", parse_mode=ParseMode.HTML)
         return
 
     cur = await DB.execute(
         "INSERT INTO reminders (user_id, chat_id, text, run_at, job_id, is_sent, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
-        (message.from_user.id, message.chat.id, reminder_text, parsed.isoformat(), "", datetime.utcnow().isoformat()),
+        (message.from_user.id, message.chat.id, reminder_text, parsed.isoformat(), "", now_local_iso()),
     )
     await DB.commit()
     rid = cur.lastrowid
@@ -855,7 +889,7 @@ async def remind_add_receive(message: Message, state: FSMContext):
     await DB.commit()
 
     lines = [
-        f"Когда: <code>{parsed.strftime('%Y-%m-%d %H:%M')} UTC</code>",
+        f"Когда: <code>{parsed.strftime('%Y-%m-%d %H:%M')}</code>",
         f"Текст: <blockquote>{escape_html(reminder_text)}</blockquote>",
     ]
     text, kb = short_card("Напоминание создано", lines, undo_callback=f"undo:reminder:{rid}")
@@ -948,33 +982,15 @@ async def fallback_quick_inputs(message: Message, state: FSMContext):
 
     text_raw = (message.text or "").strip()
 
-    # Quick expense: starts with number, e.g. "450 кофе"
-    m = re.match(r"^(\d+(?:[.,]\d+)?)\s+(.+)$", text_raw)
-    if m and not text_raw.lower().startswith("напомни"):
-        # treat as quick expense
-        amount = float(m.group(1).replace(",", "."))
-        rest = m.group(2).strip()
-        parts = rest.split(maxsplit=1)
-        category = parts[0]
-        note = parts[1] if len(parts) > 1 else None
-        cur = await DB.execute(
-            "INSERT INTO expenses (user_id, amount, category, note, created_at) VALUES (?, ?, ?, ?, ?)",
-            (message.from_user.id, amount, category, note, datetime.utcnow().isoformat()),
-        )
-        await DB.commit()
-        exp_id = cur.lastrowid
-        lines = [f"Сумма: {money_fmt(amount)}", f"Категория: <b>{escape_html(category)}</b>"]
-        if note:
-            lines.append(f"Заметка: <blockquote>{escape_html(note)}</blockquote>")
-        text, kb = short_card("Расход добавлен", lines, undo_callback=f"undo:expense:{exp_id}")
-        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-        return
-
-    # Quick remind: contains 'напомни'
     if text_raw.lower().startswith("напомни"):
+        normalized = normalize_russian_numerals(text_raw)
         parsed = dateparser.parse(
-            text_raw,
-            settings={"PREFER_DATES_FROM": "future", "RETURN_AS_TIMEZONE_AWARE": False},
+            normalized,
+            settings={
+                "PREFER_DATES_FROM": "future",
+                "TIMEZONE": "Europe/Samara",
+                "RETURN_AS_TIMEZONE_AWARE": True,
+            },
         )
         if not parsed:
             await message.answer(
@@ -982,12 +998,14 @@ async def fallback_quick_inputs(message: Message, state: FSMContext):
                 parse_mode=ParseMode.HTML,
             )
             return
-        if parsed <= datetime.utcnow():
-            await message.answer("Время должно быть в будущем (UTC).", parse_mode=ParseMode.HTML)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=TZ)
+        if parsed <= now_local():
+            await message.answer("Время должно быть в будущем.", parse_mode=ParseMode.HTML)
             return
         cur = await DB.execute(
             "INSERT INTO reminders (user_id, chat_id, text, run_at, job_id, is_sent, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
-            (message.from_user.id, message.chat.id, text_raw, parsed.isoformat(), "", datetime.utcnow().isoformat()),
+            (message.from_user.id, message.chat.id, text_raw, parsed.isoformat(), "", now_local_iso()),
         )
         await DB.commit()
         rid = cur.lastrowid
@@ -995,10 +1013,39 @@ async def fallback_quick_inputs(message: Message, state: FSMContext):
         await DB.execute("UPDATE reminders SET job_id = ? WHERE id = ?", (job_id, rid))
         await DB.commit()
         lines = [
-            f"Когда: <code>{parsed.strftime('%Y-%m-%d %H:%M')} UTC</code>",
+            f"Когда: <code>{parsed.strftime('%Y-%m-%d %H:%M')}</code>",
             f"Текст: <blockquote>{escape_html(text_raw)}</blockquote>",
         ]
         text, kb = short_card("Напоминание создано", lines, undo_callback=f"undo:reminder:{rid}")
+        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    # Quick expense: amount at start or end
+    amount = None
+    rest_parts = None
+    m1 = re.match(r"^(\d+(?:[.,]\d+)?)\s+(.+)$", text_raw)
+    if m1:
+        amount = float(m1.group(1).replace(",", "."))
+        rest_parts = m1.group(2).strip()
+    else:
+        m2 = re.match(r"^(.+?)\s+(\d+(?:[.,]\d+)?)$", text_raw)
+        if m2:
+            rest_parts = m2.group(1).strip()
+            amount = float(m2.group(2).replace(",", "."))
+    if amount is not None and rest_parts:
+        parts = rest_parts.split(maxsplit=1)
+        category = parts[0]
+        note = parts[1] if len(parts) > 1 else None
+        cur = await DB.execute(
+            "INSERT INTO expenses (user_id, amount, category, note, created_at) VALUES (?, ?, ?, ?, ?)",
+            (message.from_user.id, amount, category, note, now_local_iso()),
+        )
+        await DB.commit()
+        exp_id = cur.lastrowid
+        lines = [f"Сумма: {money_fmt(amount)}", f"Категория: <b>{escape_html(category)}</b>"]
+        if note:
+            lines.append(f"Заметка: <blockquote>{escape_html(note)}</blockquote>")
+        text, kb = short_card("Расход добавлен", lines, undo_callback=f"undo:expense:{exp_id}")
         await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
