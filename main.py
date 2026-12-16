@@ -45,6 +45,15 @@ if _db_dir:
 
 TZ = ZoneInfo("Europe/Samara")
 
+
+def now_local() -> datetime:
+    return datetime.now(TZ)
+
+
+def now_local_iso() -> str:
+    return now_local().isoformat()
+
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -426,9 +435,9 @@ async def render_habits_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     if not habits:
         return "✅ <b>Привычки</b>\nПока нет привычек. Добавь первую!", back_kb("habits")
 
-    today = date.today().isoformat()
+    today = now_local().date().isoformat()
     # last 7 days window
-    days = [(date.today() - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
+    days = [(now_local().date() - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
     lines = ["✅ <b>Привычки</b>", "За последние 7 дней:", ""]
     for h in habits:
         hid = int(h["id"])
@@ -744,7 +753,7 @@ async def habit_toggle_cb(call: CallbackQuery):
         await call.answer("Нет доступа.", show_alert=True)
         return
     hid = int(call.data.split(":")[2])
-    today = date.today().isoformat()
+    today = now_local().date().isoformat()
     # check ownership
     cur = await DB.execute("SELECT id FROM habits WHERE id = ? AND user_id = ?", (hid, call.from_user.id))
     if not await cur.fetchone():
