@@ -1,0 +1,1043 @@
+import asyncio
+import logging
+import os
+import re
+from datetime import datetime, date, timedelta
+from typing import Optional
+
+import aiosqlite
+import dateparser
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    FSInputFile,
+)
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
+from dotenv import load_dotenv
+
+# -------------------- ENV & BASIC SETUP --------------------
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is not set. Put it into environment variables.")
+if not ADMIN_ID_RAW.isdigit():
+    raise RuntimeError("ADMIN_ID is not set or not a number. Put it into environment variables.")
+ADMIN_ID = int(ADMIN_ID_RAW)
+
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("tg_personal_bot")
+
+router = Router()
+scheduler = AsyncIOScheduler(timezone="UTC")
+
+
+# -------------------- HELPERS: ACCESS & UI --------------------
+def is_admin(user_id: int) -> bool:
+    return user_id == ADMIN_ID
+
+
+def admin_only_filter():
+    async def _filter(event) -> bool:
+        if isinstance(event, Message):
+            return is_admin(event.from_user.id)
+        if isinstance(event, CallbackQuery):
+            return is_admin(event.from_user.id)
+        return False
+
+    return _filter
+
+
+def back_kb(target: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"nav:{target}")]
+        ]
+    )
+
+
+def home_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💰 Финансы", callback_data="nav:finance")],
+            [InlineKeyboardButton(text="✅ Привычки", callback_data="nav:habits")],
+            [InlineKeyboardButton(text="📝 Заметки", callback_data="nav:notes")],
+            [InlineKeyboardButton(text="⏰ Напоминания", callback_data="nav:remind")],
+            [InlineKeyboardButton(text="💾 Бэкап БД", callback_data="nav:backup")],
+        ]
+    )
+
+
+def finance_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Добавить расход", callback_data="finance:add")],
+            [InlineKeyboardButton(text="📊 Итоги за месяц", callback_data="finance:summary")],
+            [InlineKeyboardButton(text="🧾 Последние расходы", callback_data="finance:recent")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="nav:home")],
+        ]
+    )
+
+
+def habits_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Добавить привычку", callback_data="habits:add")],
+            [InlineKeyboardButton(text="📋 Мои привычки", callback_data="habits:list")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="nav:home")],
+        ]
+    )
+
+
+def notes_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Добавить заметку", callback_data="notes:add")],
+            [InlineKeyboardButton(text="📚 Список заметок", callback_data="notes:list")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="nav:home")],
+        ]
+    )
+
+
+def remind_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Добавить напоминание", callback_data="remind:add")],
+            [InlineKeyboardButton(text="📌 Активные", callback_data="remind:list")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="nav:home")],
+        ]
+    )
+
+
+def progress_bar(percent: int, length: int = 10) -> str:
+    percent = max(0, min(100, percent))
+    filled = int(round((percent / 100) * length))
+    empty = length - filled
+    return "🟩" * filled + "⬜" * empty
+
+
+def money_fmt(value: float) -> str:
+    return f"<code>{value:,.2f}</code>".replace(",", " ")
+
+
+def escape_html(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def short_card(title: str, lines: list[str], undo_callback: Optional[str] = None) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    body = "\n".join(lines)
+    text = f"✨ <b>{escape_html(title)}</b>\n{body}"
+    kb = None
+    if undo_callback:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data=undo_callback)]]
+        )
+    return text, kb
+
+
+# -------------------- FSM STATES --------------------
+class FinanceStates(StatesGroup):
+    waiting_amount_category = State()
+
+
+class HabitStates(StatesGroup):
+    waiting_name = State()
+
+
+class NoteStates(StatesGroup):
+    waiting_text = State()
+
+
+class RemindStates(StatesGroup):
+    waiting_text_time = State()
+
+
+# -------------------- DB --------------------
+DB: Optional[aiosqlite.Connection] = None
+
+
+async def db_init():
+    global DB
+    DB = await aiosqlite.connect(DB_PATH)
+    DB.row_factory = aiosqlite.Row
+    await DB.execute("PRAGMA journal_mode=WAL;")
+    await DB.execute("PRAGMA synchronous=NORMAL;")
+    await DB.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS expenses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            category TEXT NOT NULL,
+            note TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS habits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS habit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            habit_id INTEGER NOT NULL,
+            log_date TEXT NOT NULL,
+            UNIQUE(habit_id, log_date)
+        );
+
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            run_at TEXT NOT NULL,
+            job_id TEXT NOT NULL,
+            is_sent INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    await DB.commit()
+
+
+async def db_close():
+    global DB
+    if DB:
+        await DB.close()
+        DB = None
+
+
+# -------------------- REMINDERS (APSCHEDULER) --------------------
+async def send_reminder_job(reminder_id: int):
+    if DB is None:
+        return
+    cur = await DB.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,))
+    row = await cur.fetchone()
+    if not row:
+        return
+    if int(row["is_sent"]) == 1:
+        return
+
+    bot: Bot = scheduler._event_loop  # not used; we'll use global bot via app
+    # send via stored chat_id
+    try:
+        from __main__ import bot as global_bot  # fallback not reliable
+    except Exception:
+        global_bot = None
+
+    # Better: use scheduler's configured bot by storing in app state; simpler: re-create send by importing later.
+    # We'll handle sending by passing bot instance through job args carefully.
+    pass
+
+
+# We'll store bot instance for scheduler jobs
+BOT_INSTANCE: Optional[Bot] = None
+
+
+async def _job_send_reminder(reminder_id: int):
+    if DB is None or BOT_INSTANCE is None:
+        return
+    cur = await DB.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,))
+    row = await cur.fetchone()
+    if not row:
+        return
+    if int(row["is_sent"]) == 1:
+        return
+    chat_id = int(row["chat_id"])
+    text = str(row["text"])
+    msg = (
+        "⏰ <b>Напоминание</b>\n"
+        f"<blockquote>{escape_html(text)}</blockquote>"
+    )
+    try:
+        await BOT_INSTANCE.send_message(chat_id=chat_id, text=msg, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        logger.exception("Failed to send reminder %s: %s", reminder_id, e)
+    await DB.execute("UPDATE reminders SET is_sent = 1 WHERE id = ?", (reminder_id,))
+    await DB.commit()
+
+
+def schedule_reminder_job(reminder_id: int, run_at: datetime):
+    job_id = f"reminder_{reminder_id}"
+    scheduler.add_job(
+        _job_send_reminder,
+        trigger=DateTrigger(run_date=run_at),
+        id=job_id,
+        args=[reminder_id],
+        replace_existing=True,
+        misfire_grace_time=60,
+    )
+    return job_id
+
+
+async def load_pending_reminders():
+    if DB is None:
+        return
+    now = datetime.utcnow()
+    cur = await DB.execute(
+        "SELECT id, run_at, is_sent FROM reminders WHERE is_sent = 0"
+    )
+    rows = await cur.fetchall()
+    for r in rows:
+        run_at = datetime.fromisoformat(r["run_at"])
+        if run_at <= now:
+            # fire soon
+            schedule_reminder_job(int(r["id"]), datetime.utcnow() + timedelta(seconds=2))
+        else:
+            schedule_reminder_job(int(r["id"]), run_at)
+
+
+# -------------------- UI RENDERERS --------------------
+async def render_home() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "🏠 <b>Главный экран</b>\n"
+        "Выбери раздел:"
+    )
+    return text, home_kb()
+
+
+async def render_finance_home() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "💰 <b>Финансы</b>\n"
+        "Быстро добавляй расходы и смотри итоги."
+    )
+    return text, finance_kb()
+
+
+async def render_finance_summary(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    if DB is None:
+        return "Ошибка БД.", back_kb("finance")
+    today = date.today()
+    month_start = today.replace(day=1).isoformat()
+    cur = await DB.execute(
+        "SELECT category, SUM(amount) as s FROM expenses WHERE user_id = ? AND date(created_at) >= date(?) GROUP BY category ORDER BY s DESC",
+        (user_id, month_start),
+    )
+    rows = await cur.fetchall()
+    total = sum(float(r["s"]) for r in rows) if rows else 0.0
+    # Simple visual goal bar (arbitrary scale): assume 50000 as soft scale for bar feel; still informative
+    soft_goal = 50000.0
+    percent = int(min(100, (total / soft_goal) * 100)) if soft_goal > 0 else 0
+    bar = progress_bar(percent, 10)
+
+    lines = ["📊 <b>Итоги за месяц</b>", f"Потрачено: {money_fmt(total)}", f"{bar} <code>{percent}%</code>", ""]
+    if not rows:
+        lines.append("Пока нет расходов за этот месяц.")
+    else:
+        lines.append("<b>По категориям:</b>")
+        for r in rows:
+            cat = escape_html(str(r["category"]))
+            lines.append(f"• <b>{cat}</b>: {money_fmt(float(r['s']))}")
+    return "\n".join(lines), back_kb("finance")
+
+
+async def render_finance_recent(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    if DB is None:
+        return "Ошибка БД.", back_kb("finance")
+    cur = await DB.execute(
+        "SELECT id, amount, category, note, created_at FROM expenses WHERE user_id = ? ORDER BY id DESC LIMIT 10",
+        (user_id,),
+    )
+    rows = await cur.fetchall()
+    lines = ["🧾 <b>Последние расходы</b>", ""]
+    if not rows:
+        lines.append("Записей пока нет.")
+    else:
+        for r in rows:
+            dt = str(r["created_at"])[:16].replace("T", " ")
+            cat = escape_html(str(r["category"]))
+            note = escape_html(str(r["note"])) if r["note"] else ""
+            note_part = f' — <blockquote>{note}</blockquote>' if note else ""
+            lines.append(f"• {dt} • <b>{cat}</b> • {money_fmt(float(r['amount']))}{note_part}")
+    return "\n".join(lines), back_kb("finance")
+
+
+async def render_habits_home() -> tuple[str, InlineKeyboardMarkup]:
+    text = "✅ <b>Привычки</b>\nОтмечай выполнение и следи за прогрессом."
+    return text, habits_kb()
+
+
+async def render_habits_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    if DB is None:
+        return "Ошибка БД.", back_kb("habits")
+    cur = await DB.execute("SELECT id, name FROM habits WHERE user_id = ? ORDER BY id DESC", (user_id,))
+    habits = await cur.fetchall()
+    if not habits:
+        return "✅ <b>Привычки</b>\nПока нет привычек. Добавь первую!", back_kb("habits")
+
+    today = date.today().isoformat()
+    # last 7 days window
+    days = [(date.today() - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
+    lines = ["✅ <b>Привычки</b>", "За последние 7 дней:", ""]
+    for h in habits:
+        hid = int(h["id"])
+        name = escape_html(str(h["name"]))
+        cur2 = await DB.execute(
+            "SELECT log_date FROM habit_logs WHERE habit_id = ? AND log_date IN ({seq})".format(seq=",".join(["?"] * len(days))),
+            (hid, *days),
+        )
+        done_set = {str(x["log_date"]) for x in await cur2.fetchall()}
+        done_count = len(done_set)
+        percent = int(round((done_count / 7) * 100))
+        bar = progress_bar(percent, 7)
+        mark = "✅" if today in done_set else "⬜"
+        lines.append(f"<b>{name}</b> {mark}")
+        lines.append(f"{bar} <code>{done_count}/7</code>")
+        # toggle button
+    # Build keyboard with toggles
+    buttons = []
+    for h in habits:
+        hid = int(h["id"])
+        name = str(h["name"])
+        # check today
+        cur3 = await DB.execute("SELECT 1 FROM habit_logs WHERE habit_id = ? AND log_date = ?", (hid, today))
+        exists = await cur3.fetchone()
+        label = f"{'✅' if exists else '➕'} {name[:18]}"
+        buttons.append([InlineKeyboardButton(text=label, callback_data=f"habit:toggle:{hid}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="nav:habits")])
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    return "\n".join(lines), kb
+
+
+async def render_notes_home() -> tuple[str, InlineKeyboardMarkup]:
+    text = "📝 <b>Заметки</b>\nХрани короткие мысли и важное."
+    return text, notes_kb()
+
+
+async def render_notes_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    if DB is None:
+        return "Ошибка БД.", back_kb("notes")
+    cur = await DB.execute("SELECT id, text, created_at FROM notes WHERE user_id = ? ORDER BY id DESC LIMIT 15", (user_id,))
+    rows = await cur.fetchall()
+    lines = ["📚 <b>Список заметок</b>", ""]
+    if not rows:
+        lines.append("Пока нет заметок.")
+    else:
+        for r in rows:
+            dt = str(r["created_at"])[:10]
+            t = escape_html(str(r["text"]))
+            lines.append(f"• <code>{dt}</code>\n  <blockquote>{t}</blockquote>")
+    return "\n".join(lines), back_kb("notes")
+
+
+async def render_remind_home() -> tuple[str, InlineKeyboardMarkup]:
+    text = "⏰ <b>Напоминания</b>\nСоздавай напоминания в свободной форме."
+    return text, remind_kb()
+
+
+async def render_remind_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    if DB is None:
+        return "Ошибка БД.", back_kb("remind")
+    cur = await DB.execute(
+        "SELECT id, text, run_at, is_sent FROM reminders WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+        (user_id,),
+    )
+    rows = await cur.fetchall()
+    lines = ["📌 <b>Активные/последние напоминания</b>", ""]
+    active_found = False
+    for r in rows:
+        if int(r["is_sent"]) == 1:
+            continue
+        active_found = True
+        run_at = str(r["run_at"])[:16].replace("T", " ")
+        t = escape_html(str(r["text"]))
+        lines.append(f"• <code>{run_at} UTC</code> — <blockquote>{t}</blockquote>")
+    if not active_found:
+        lines.append("Активных напоминаний нет.")
+    return "\n".join(lines), back_kb("remind")
+
+
+# -------------------- HANDLERS: COMMANDS --------------------
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Доступ запрещён.")
+        return
+    await state.clear()
+    text, kb = await render_home()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@router.message(Command("finance"))
+async def cmd_finance(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Доступ запрещён.")
+        return
+    await state.clear()
+    text, kb = await render_finance_home()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@router.message(Command("habits"))
+async def cmd_habits(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Доступ запрещён.")
+        return
+    await state.clear()
+    text, kb = await render_habits_home()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@router.message(Command("notes"))
+async def cmd_notes(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Доступ запрещён.")
+        return
+    await state.clear()
+    text, kb = await render_notes_home()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@router.message(Command("remind"))
+async def cmd_remind(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Доступ запрещён.")
+        return
+    await state.clear()
+    text, kb = await render_remind_home()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@router.message(Command("backup"))
+async def cmd_backup(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Доступ запрещён.")
+        return
+    await state.clear()
+    try:
+        await message.answer_document(FSInputFile(DB_PATH), caption="📦 <b>Бэкап базы</b>", parse_mode=ParseMode.HTML)
+    except Exception as e:
+        await message.answer(f"Не удалось отправить файл: <code>{escape_html(str(e))}</code>", parse_mode=ParseMode.HTML)
+
+
+# -------------------- CALLBACK NAV --------------------
+@router.callback_query(F.data.startswith("nav:"))
+async def on_nav(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.clear()
+    target = call.data.split("nav:", 1)[1]
+
+    if target == "home":
+        text, kb = await render_home()
+    elif target == "finance":
+        text, kb = await render_finance_home()
+    elif target == "habits":
+        text, kb = await render_habits_home()
+    elif target == "notes":
+        text, kb = await render_notes_home()
+    elif target == "remind":
+        text, kb = await render_remind_home()
+    elif target == "backup":
+        try:
+            await call.message.answer_document(FSInputFile(DB_PATH), caption="📦 <b>Бэкап базы</b>", parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await call.message.answer(f"Не удалось отправить файл: <code>{escape_html(str(e))}</code>", parse_mode=ParseMode.HTML)
+        await call.answer()
+        return
+    else:
+        text, kb = "Неизвестный раздел.", home_kb()
+
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await call.answer()
+
+
+# -------------------- FINANCE FLOW --------------------
+@router.callback_query(F.data == "finance:add")
+async def finance_add_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.set_state(FinanceStates.waiting_amount_category)
+    text = (
+        "➕ <b>Добавить расход</b>\n"
+        "Отправь сообщение в формате:\n"
+        "<code>450 кофе</code> или <code>1200 такси заметка</code>"
+    )
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("finance"))
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("finance"))
+    await call.answer()
+
+
+@router.message(FinanceStates.waiting_amount_category)
+async def finance_add_receive(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    raw = (message.text or "").strip()
+    # parse: first token amount, second category, rest note optional
+    parts = raw.split(maxsplit=2)
+    if len(parts) < 2:
+        await message.answer(
+            "Нужно минимум: <code>сумма категория</code>. Пример: <code>450 кофе</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    amount_str = parts[0].replace(",", ".")
+    try:
+        amount = float(amount_str)
+    except ValueError:
+        await message.answer("Сумма должна быть числом. Пример: <code>450</code>", parse_mode=ParseMode.HTML)
+        return
+    category = parts[1]
+    note = parts[2] if len(parts) >= 3 else None
+
+    cur = await DB.execute(
+        "INSERT INTO expenses (user_id, amount, category, note, created_at) VALUES (?, ?, ?, ?, ?)",
+        (message.from_user.id, amount, category, note, datetime.utcnow().isoformat()),
+    )
+    await DB.commit()
+    exp_id = cur.lastrowid
+
+    lines = [
+        f"Сумма: {money_fmt(amount)}",
+        f"Категория: <b>{escape_html(category)}</b>",
+    ]
+    if note:
+        lines.append(f"Заметка: <blockquote>{escape_html(note)}</blockquote>")
+    text, kb = short_card("Расход добавлен", lines, undo_callback=f"undo:expense:{exp_id}")
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await state.clear()
+
+
+@router.callback_query(F.data == "finance:summary")
+async def finance_summary_cb(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    text, kb = await render_finance_summary(call.from_user.id)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data == "finance:recent")
+async def finance_recent_cb(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    text, kb = await render_finance_recent(call.from_user.id)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await call.answer()
+
+
+# -------------------- HABITS FLOW --------------------
+@router.callback_query(F.data == "habits:add")
+async def habits_add_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.set_state(HabitStates.waiting_name)
+    text = "➕ <b>Добавить привычку</b>\nОтправь название привычки одним сообщением."
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("habits"))
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("habits"))
+    await call.answer()
+
+
+@router.message(HabitStates.waiting_name)
+async def habits_add_receive(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("Название не может быть пустым.")
+        return
+    await DB.execute(
+        "INSERT INTO habits (user_id, name, created_at) VALUES (?, ?, ?)",
+        (message.from_user.id, name, datetime.utcnow().isoformat()),
+    )
+    await DB.commit()
+    text, kb = short_card("Привычка добавлена", [f"Название: <b>{escape_html(name)}</b>"])
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await state.clear()
+
+
+@router.callback_query(F.data == "habits:list")
+async def habits_list_cb(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    text, kb = await render_habits_list(call.from_user.id)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("habit:toggle:"))
+async def habit_toggle_cb(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    hid = int(call.data.split(":")[2])
+    today = date.today().isoformat()
+    # check ownership
+    cur = await DB.execute("SELECT id FROM habits WHERE id = ? AND user_id = ?", (hid, call.from_user.id))
+    if not await cur.fetchone():
+        await call.answer("Не найдено.", show_alert=True)
+        return
+    cur2 = await DB.execute("SELECT id FROM habit_logs WHERE habit_id = ? AND log_date = ?", (hid, today))
+    existing = await cur2.fetchone()
+    if existing:
+        await DB.execute("DELETE FROM habit_logs WHERE id = ?", (existing["id"],))
+        await DB.commit()
+        await call.answer("Снято за сегодня.")
+    else:
+        try:
+            await DB.execute("INSERT INTO habit_logs (habit_id, log_date) VALUES (?, ?)", (hid, today))
+            await DB.commit()
+            await call.answer("Отмечено ✅")
+        except Exception:
+            await call.answer("Уже отмечено.")
+    # refresh list
+    text, kb = await render_habits_list(call.from_user.id)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        pass
+
+
+# -------------------- NOTES FLOW --------------------
+@router.callback_query(F.data == "notes:add")
+async def notes_add_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.set_state(NoteStates.waiting_text)
+    text = "➕ <b>Добавить заметку</b>\nОтправь текст заметки одним сообщением."
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("notes"))
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("notes"))
+    await call.answer()
+
+
+@router.message(NoteStates.waiting_text)
+async def notes_add_receive(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text_note = (message.text or "").strip()
+    if not text_note:
+        await message.answer("Заметка не может быть пустой.")
+        return
+    cur = await DB.execute(
+        "INSERT INTO notes (user_id, text, created_at) VALUES (?, ?, ?)",
+        (message.from_user.id, text_note, datetime.utcnow().isoformat()),
+    )
+    await DB.commit()
+    note_id = cur.lastrowid
+    text, kb = short_card(
+        "Заметка сохранена",
+        [f"<blockquote>{escape_html(text_note)}</blockquote>"],
+        undo_callback=f"undo:note:{note_id}",
+    )
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await state.clear()
+
+
+@router.callback_query(F.data == "notes:list")
+async def notes_list_cb(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    text, kb = await render_notes_list(call.from_user.id)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await call.answer()
+
+
+# -------------------- REMINDERS FLOW --------------------
+@router.callback_query(F.data == "remind:add")
+async def remind_add_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.set_state(RemindStates.waiting_text_time)
+    text = (
+        "➕ <b>Добавить напоминание</b>\n"
+        "Отправь в формате:\n"
+        "<code>напомни завтра в 10:00 позвонить маме</code>"
+    )
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("remind"))
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("remind"))
+    await call.answer()
+
+
+@router.message(RemindStates.waiting_text_time)
+async def remind_add_receive(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    raw = (message.text or "").strip()
+    if not raw:
+        await message.answer("Сообщение пустое.")
+        return
+
+    # Try to parse datetime from text
+    parsed = dateparser.parse(
+        raw,
+        settings={
+            "PREFER_DATES_FROM": "future",
+            "RETURN_AS_TIMEZONE_AWARE": False,
+        },
+    )
+    if not parsed:
+        await message.answer(
+            "Не удалось распознать дату/время. Пример:\n<code>напомни завтра в 10:00 позвонить маме</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    # Extract reminder text: remove the parsed time expression roughly by using original minus detected phrase is hard;
+    # simpler: if user wrote "напомни ...", keep as is but store full raw as text; also fine.
+    reminder_text = raw
+    # Clean a common prefix
+    low = raw.lower()
+    if low.startswith("напомни"):
+        # keep full raw for clarity
+        reminder_text = raw
+
+    now = datetime.utcnow()
+    if parsed <= now:
+        await message.answer("Время должно быть в будущем (UTC). Попробуй ещё раз.", parse_mode=ParseMode.HTML)
+        return
+
+    cur = await DB.execute(
+        "INSERT INTO reminders (user_id, chat_id, text, run_at, job_id, is_sent, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
+        (message.from_user.id, message.chat.id, reminder_text, parsed.isoformat(), "", datetime.utcnow().isoformat()),
+    )
+    await DB.commit()
+    rid = cur.lastrowid
+    job_id = schedule_reminder_job(rid, parsed)
+    await DB.execute("UPDATE reminders SET job_id = ? WHERE id = ?", (job_id, rid))
+    await DB.commit()
+
+    lines = [
+        f"Когда: <code>{parsed.strftime('%Y-%m-%d %H:%M')} UTC</code>",
+        f"Текст: <blockquote>{escape_html(reminder_text)}</blockquote>",
+    ]
+    text, kb = short_card("Напоминание создано", lines, undo_callback=f"undo:reminder:{rid}")
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await state.clear()
+
+
+@router.callback_query(F.data == "remind:list")
+async def remind_list_cb(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    text, kb = await render_remind_list(call.from_user.id)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await call.answer()
+
+
+# -------------------- UNDO HANDLERS --------------------
+@router.callback_query(F.data.startswith("undo:"))
+async def undo_cb(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    parts = call.data.split(":")
+    if len(parts) != 3:
+        await call.answer("Некорректная операция.")
+        return
+    kind, sid = parts[1], parts[2]
+    try:
+        rid = int(sid)
+    except ValueError:
+        await call.answer("Некорректный ID.")
+        return
+
+    if kind == "expense":
+        cur = await DB.execute("DELETE FROM expenses WHERE id = ? AND user_id = ?", (rid, call.from_user.id))
+        await DB.commit()
+        if cur.rowcount > 0:
+            await call.answer("Расход удалён.")
+            try:
+                await call.message.edit_text("↩️ <b>Расход отменён</b>", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        else:
+            await call.answer("Не найдено или уже удалено.")
+    elif kind == "note":
+        cur = await DB.execute("DELETE FROM notes WHERE id = ? AND user_id = ?", (rid, call.from_user.id))
+        await DB.commit()
+        if cur.rowcount > 0:
+            await call.answer("Заметка удалена.")
+            try:
+                await call.message.edit_text("↩️ <b>Заметка удалена</b>", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        else:
+            await call.answer("Не найдено или уже удалено.")
+    elif kind == "reminder":
+        cur = await DB.execute("SELECT job_id FROM reminders WHERE id = ? AND user_id = ?", (rid, call.from_user.id))
+        row = await cur.fetchone()
+        if not row:
+            await call.answer("Не найдено.")
+            return
+        job_id = str(row["job_id"])
+        try:
+            if job_id:
+                scheduler.remove_job(job_id)
+        except Exception:
+            pass
+        await DB.execute("DELETE FROM reminders WHERE id = ? AND user_id = ?", (rid, call.from_user.id))
+        await DB.commit()
+        await call.answer("Напоминание отменено.")
+        try:
+            await call.message.edit_text("↩️ <b>Напоминание отменено</b>", parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+    else:
+        await call.answer("Неизвестный тип.")
+
+
+# -------------------- FALLBACK: QUICK INPUTS (optional convenience) --------------------
+@router.message(F.text)
+async def fallback_quick_inputs(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    if await state.get_state() is not None:
+        return  # let state handlers process
+
+    text_raw = (message.text or "").strip()
+
+    # Quick expense: starts with number, e.g. "450 кофе"
+    m = re.match(r"^(\d+(?:[.,]\d+)?)\s+(.+)$", text_raw)
+    if m and not text_raw.lower().startswith("напомни"):
+        # treat as quick expense
+        amount = float(m.group(1).replace(",", "."))
+        rest = m.group(2).strip()
+        parts = rest.split(maxsplit=1)
+        category = parts[0]
+        note = parts[1] if len(parts) > 1 else None
+        cur = await DB.execute(
+            "INSERT INTO expenses (user_id, amount, category, note, created_at) VALUES (?, ?, ?, ?, ?)",
+            (message.from_user.id, amount, category, note, datetime.utcnow().isoformat()),
+        )
+        await DB.commit()
+        exp_id = cur.lastrowid
+        lines = [f"Сумма: {money_fmt(amount)}", f"Категория: <b>{escape_html(category)}</b>"]
+        if note:
+            lines.append(f"Заметка: <blockquote>{escape_html(note)}</blockquote>")
+        text, kb = short_card("Расход добавлен", lines, undo_callback=f"undo:expense:{exp_id}")
+        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    # Quick remind: contains 'напомни'
+    if text_raw.lower().startswith("напомни"):
+        parsed = dateparser.parse(
+            text_raw,
+            settings={"PREFER_DATES_FROM": "future", "RETURN_AS_TIMEZONE_AWARE": False},
+        )
+        if not parsed:
+            await message.answer(
+                "Не понял время. Пример: <code>напомни завтра в 10:00 позвонить</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if parsed <= datetime.utcnow():
+            await message.answer("Время должно быть в будущем (UTC).", parse_mode=ParseMode.HTML)
+            return
+        cur = await DB.execute(
+            "INSERT INTO reminders (user_id, chat_id, text, run_at, job_id, is_sent, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
+            (message.from_user.id, message.chat.id, text_raw, parsed.isoformat(), "", datetime.utcnow().isoformat()),
+        )
+        await DB.commit()
+        rid = cur.lastrowid
+        job_id = schedule_reminder_job(rid, parsed)
+        await DB.execute("UPDATE reminders SET job_id = ? WHERE id = ?", (job_id, rid))
+        await DB.commit()
+        lines = [
+            f"Когда: <code>{parsed.strftime('%Y-%m-%d %H:%M')} UTC</code>",
+            f"Текст: <blockquote>{escape_html(text_raw)}</blockquote>",
+        ]
+        text, kb = short_card("Напоминание создано", lines, undo_callback=f"undo:reminder:{rid}")
+        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+
+# -------------------- MAIN --------------------
+async def set_commands(bot: Bot):
+    commands = [
+        BotCommand(command="start", description="Главный экран"),
+        BotCommand(command="finance", description="Финансы"),
+        BotCommand(command="habits", description="Привычки"),
+        BotCommand(command="notes", description="Заметки"),
+        BotCommand(command="remind", description="Напоминания"),
+        BotCommand(command="backup", description="Скачать базу"),
+    ]
+    await bot.set_my_commands(commands)
+
+
+async def main():
+    global BOT_INSTANCE
+    await db_init()
+
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    BOT_INSTANCE = bot
+
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    await set_commands(bot)
+    scheduler.start()
+    await load_pending_reminders()
+
+    logger.info("Bot started (long polling). Admin ID: %s", ADMIN_ID)
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        scheduler.shutdown(wait=False)
+        await db_close()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
