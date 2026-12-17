@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import os
 import re
@@ -13,8 +14,10 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     BotCommand,
     CallbackQuery,
     InlineKeyboardButton,
@@ -25,6 +28,8 @@ from aiogram.types import (
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
 from dotenv import load_dotenv
+from openpyxl import Workbook
+from openpyxl.styles import Font
 
 # -------------------- ENV & BASIC SETUP --------------------
 load_dotenv()
@@ -163,14 +168,29 @@ def back_kb(target: str) -> InlineKeyboardMarkup:
     )
 
 
+def home_button_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🏠 В меню", callback_data="nav:home")]
+        ]
+    )
+
+
 def home_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💰 Финансы", callback_data="nav:finance")],
-            [InlineKeyboardButton(text="✅ Привычки", callback_data="nav:habits")],
-            [InlineKeyboardButton(text="📝 Заметки", callback_data="nav:notes")],
-            [InlineKeyboardButton(text="⏰ Напоминания", callback_data="nav:remind")],
-            [InlineKeyboardButton(text="💾 Бэкап БД", callback_data="nav:backup")],
+            [
+                InlineKeyboardButton(text="💰 Финансы", callback_data="nav:finance"),
+                InlineKeyboardButton(text="✅ Привычки", callback_data="nav:habits"),
+            ],
+            [
+                InlineKeyboardButton(text="📝 Заметки", callback_data="nav:notes"),
+                InlineKeyboardButton(text="⏰ Напоминания", callback_data="nav:remind"),
+            ],
+            [
+                InlineKeyboardButton(text="🔄 Обновить сводку", callback_data="nav:home"),
+                InlineKeyboardButton(text="💾 Бэкап БД", callback_data="nav:backup"),
+            ],
         ]
     )
 
@@ -181,6 +201,8 @@ def finance_kb() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="➕ Добавить расход", callback_data="finance:add")],
             [InlineKeyboardButton(text="📊 Итоги за месяц", callback_data="finance:summary")],
             [InlineKeyboardButton(text="🧾 Последние расходы", callback_data="finance:recent")],
+            [InlineKeyboardButton(text="📥 Выгрузить в Excel", callback_data="finance:excel")],
+            [InlineKeyboardButton(text="🎯 Лимит на месяц", callback_data="finance:limit")],
             [InlineKeyboardButton(text="⬅️ Назад", callback_data="nav:home")],
         ]
     )
@@ -201,6 +223,7 @@ def notes_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="➕ Добавить заметку", callback_data="notes:add")],
             [InlineKeyboardButton(text="📚 Список заметок", callback_data="notes:list")],
+            [InlineKeyboardButton(text="🔍 Поиск заметок", callback_data="notes:search")],
             [InlineKeyboardButton(text="⬅️ Назад", callback_data="nav:home")],
         ]
     )
@@ -216,11 +239,26 @@ def remind_kb() -> InlineKeyboardMarkup:
     )
 
 
+WEEKDAYS_RU = [
+    "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье",
+]
+MONTHS_RU_SHORT = [
+    "янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек",
+]
+
+
 def progress_bar(percent: int, length: int = 10) -> str:
     percent = max(0, min(100, percent))
     filled = int(round((percent / 100) * length))
     empty = length - filled
     return "🟩" * filled + "⬜" * empty
+
+
+def budget_bar(percent: int, length: int = 10) -> str:
+    percent = max(0, min(100, percent))
+    color = "🟩" if percent < 70 else "🟨" if percent < 90 else "🟥"
+    filled = int(round((percent / 100) * length))
+    return color * filled + "⬜" * (length - filled)
 
 
 def money_fmt(value: float) -> str:
@@ -231,20 +269,72 @@ def escape_html(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def short_card(title: str, lines: list[str], undo_callback: Optional[str] = None) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+async def get_monthly_limit(user_id: int) -> float:
+    if DB is None:
+        return 50000.0
+    cur = await DB.execute("SELECT monthly_limit FROM settings WHERE user_id = ?", (user_id,))
+    row = await cur.fetchone()
+    return float(row["monthly_limit"]) if row else 50000.0
+
+
+async def set_prompt(
+    call: CallbackQuery,
+    state: FSMContext,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    """Show an FSM prompt and remember its message_id for later cleanup."""
+    try:
+        prompt = await call.message.edit_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=reply_markup
+        )
+    except Exception:
+        prompt = await call.message.answer(
+            text, parse_mode=ParseMode.HTML, reply_markup=reply_markup
+        )
+    prompt_id = getattr(prompt, "message_id", call.message.message_id)
+    await state.update_data(prompt_msg_id=prompt_id)
+    await call.answer()
+
+
+async def cleanup_flow_messages(message: Message, state: FSMContext) -> None:
+    """Remove the FSM prompt and the user's answer after a successful result."""
+    data = await state.get_data()
+    prompt_msg_id = data.get("prompt_msg_id")
+    if prompt_msg_id:
+        try:
+            await message.bot.delete_message(
+                chat_id=message.chat.id, message_id=int(prompt_msg_id)
+            )
+        except Exception:
+            pass
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+def short_card(
+    title: str,
+    lines: list[str],
+    undo_callback: Optional[str] = None,
+    with_home_btn: bool = True,
+) -> tuple[str, Optional[InlineKeyboardMarkup]]:
     body = "\n".join(lines)
     text = f"✨ <b>{escape_html(title)}</b>\n{body}"
-    kb = None
+    row: list[InlineKeyboardButton] = []
     if undo_callback:
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить", callback_data=undo_callback)]]
-        )
+        row.append(InlineKeyboardButton(text="❌ Отменить", callback_data=undo_callback))
+    if with_home_btn:
+        row.append(InlineKeyboardButton(text="🏠 В меню", callback_data="nav:home"))
+    kb = InlineKeyboardMarkup(inline_keyboard=[row]) if row else None
     return text, kb
 
 
 # -------------------- FSM STATES --------------------
 class FinanceStates(StatesGroup):
     waiting_amount_category = State()
+    waiting_limit = State()
 
 
 class HabitStates(StatesGroup):
@@ -253,6 +343,7 @@ class HabitStates(StatesGroup):
 
 class NoteStates(StatesGroup):
     waiting_text = State()
+    waiting_search = State()
 
 
 class RemindStates(StatesGroup):
@@ -310,6 +401,11 @@ async def db_init():
             job_id TEXT NOT NULL,
             is_sent INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS settings (
+            user_id INTEGER PRIMARY KEY,
+            monthly_limit REAL NOT NULL DEFAULT 50000.0
         );
         """
     )
@@ -410,9 +506,63 @@ async def load_pending_reminders():
 
 
 # -------------------- UI RENDERERS --------------------
-async def render_home() -> tuple[str, InlineKeyboardMarkup]:
+async def render_home(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    today = now_local().date()
+    month_prefix = today.strftime("%Y-%m")
+    date_label = f"📅 {WEEKDAYS_RU[today.weekday()]}, {today.day} {MONTHS_RU_SHORT[today.month - 1]}"
+
+    spent = 0.0
+    habits_total = 0
+    habits_done = 0
+    reminders_today = 0
+
+    if DB is not None:
+        cur = await DB.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS s FROM expenses "
+            "WHERE user_id = ? AND substr(created_at, 1, 7) = ?",
+            (user_id, month_prefix),
+        )
+        row = await cur.fetchone()
+        spent = float(row["s"]) if row else 0.0
+
+        cur = await DB.execute("SELECT COUNT(*) AS c FROM habits WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+        habits_total = int(row["c"]) if row else 0
+        if habits_total:
+            cur = await DB.execute(
+                "SELECT COUNT(*) AS c FROM habit_logs hl "
+                "JOIN habits h ON h.id = hl.habit_id "
+                "WHERE h.user_id = ? AND hl.log_date = ?",
+                (user_id, today.isoformat()),
+            )
+            row = await cur.fetchone()
+            habits_done = int(row["c"]) if row else 0
+
+        cur = await DB.execute(
+            "SELECT COUNT(*) AS c FROM reminders "
+            "WHERE user_id = ? AND is_sent = 0 AND substr(run_at, 1, 10) = ?",
+            (user_id, today.isoformat()),
+        )
+        row = await cur.fetchone()
+        reminders_today = int(row["c"]) if row else 0
+
+    limit = await get_monthly_limit(user_id)
+    percent = int(min(100, (spent / limit) * 100)) if limit > 0 else 0
+    bar = budget_bar(percent, 10)
+
+    if habits_total:
+        habits_line = f"✅ Привычки сегодня: <code>{habits_done} из {habits_total}</code>"
+    else:
+        habits_line = "✅ Привычки сегодня: пока не добавлены"
+
     text = (
-        "🏠 <b>Главный экран</b>\n"
+        f"👋 <b>Привет, Андрей!</b>\n"
+        f"{date_label}\n\n"
+        f"💰 <b>Бюджет месяца</b>\n"
+        f"Потрачено: {money_fmt(spent)} / {money_fmt(limit)}\n"
+        f"{bar} <code>{percent}%</code>\n\n"
+        f"{habits_line}\n"
+        f"⏰ Напоминаний на сегодня: <code>{reminders_today}</code>\n\n"
         "Выбери раздел:"
     )
     return text, home_kb()
@@ -437,12 +587,11 @@ async def render_finance_summary(user_id: int) -> tuple[str, InlineKeyboardMarku
     )
     rows = await cur.fetchall()
     total = sum(float(r["s"]) for r in rows) if rows else 0.0
-    # Simple visual goal bar (arbitrary scale): assume 50000 as soft scale for bar feel; still informative
-    soft_goal = 50000.0
+    soft_goal = await get_monthly_limit(user_id)
     percent = int(min(100, (total / soft_goal) * 100)) if soft_goal > 0 else 0
     bar = progress_bar(percent, 10)
 
-    lines = ["📊 <b>Итоги за месяц</b>", f"Потрачено: {money_fmt(total)}", f"{bar} <code>{percent}%</code>", ""]
+    lines = ["📊 <b>Итоги за месяц</b>", f"Потрачено: {money_fmt(total)}", f"Лимит: {money_fmt(soft_goal)}", f"{bar} <code>{percent}%</code>", ""]
     if not rows:
         lines.append("Пока нет расходов за этот месяц.")
     else:
@@ -472,6 +621,52 @@ async def render_finance_recent(user_id: int) -> tuple[str, InlineKeyboardMarkup
             note_part = f' — <blockquote>{note}</blockquote>' if note else ""
             lines.append(f"• {dt} • <b>{cat}</b> • {money_fmt(float(r['amount']))}{note_part}")
     return "\n".join(lines), back_kb("finance")
+
+
+def build_expenses_xlsx(rows: list, month_prefix: str) -> tuple[bytes, str]:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Расходы"
+
+    headers = ["Дата и время", "Категория", "Сумма", "Заметка"]
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+
+    for r in rows:
+        dt = str(r["created_at"])[:16].replace("T", " ")
+        ws.append([dt, str(r["category"]), float(r["amount"]), str(r["note"]) if r["note"] else ""])
+
+    # Place the total row after all data rows; if there is no data, keep row 2 blank.
+    total_row = max(len(rows) + 2, 3)
+    while ws.max_row < total_row - 1:
+        ws.append([None, None, None, None])
+    ws.cell(row=total_row, column=1, value="Итого").font = Font(bold=True)
+    total_cell = ws.cell(row=total_row, column=3, value=f"=SUM(C2:C{total_row - 1})")
+    total_cell.font = Font(bold=True)
+    total_cell.number_format = '#,##0.00'
+
+    for row in ws.iter_rows(min_row=2, max_row=len(rows) + 1, min_col=3, max_col=3):
+        for cell in row:
+            cell.number_format = '#,##0.00'
+
+    # Auto-ish column widths based on content, with reasonable caps.
+    widths = {i: len(str(headers[i - 1])) for i in range(1, 5)}
+    for row in ws.iter_rows():
+        for cell in row:
+            if cell.value is None:
+                continue
+            value = str(cell.value)
+            if cell.data_type == "f":
+                continue
+            widths[cell.column] = max(widths.get(cell.column, 0), min(len(value), 80))
+    for col, width in widths.items():
+        ws.column_dimensions[chr(64 + col)].width = max(12, width + 2)
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    filename = f"expenses_{month_prefix.replace('-', '_')}.xlsx"
+    return buffer.getvalue(), filename
 
 
 async def render_habits_home() -> tuple[str, InlineKeyboardMarkup]:
@@ -526,6 +721,21 @@ async def render_notes_home() -> tuple[str, InlineKeyboardMarkup]:
     return text, notes_kb()
 
 
+def notes_delete_kb(rows: list, per_row: int = 3) -> InlineKeyboardMarkup:
+    buttons = []
+    row: list[InlineKeyboardButton] = []
+    for r in rows:
+        nid = int(r["id"])
+        row.append(InlineKeyboardButton(text=f"🗑 Удалить #{nid}", callback_data=f"note:del:{nid}"))
+        if len(row) >= per_row:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="nav:notes")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
 async def render_notes_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     if DB is None:
         return "Ошибка БД.", back_kb("notes")
@@ -533,13 +743,33 @@ async def render_notes_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     rows = await cur.fetchall()
     lines = ["📚 <b>Список заметок</b>", ""]
     if not rows:
-        lines.append("Пока нет заметок.")
-    else:
-        for r in rows:
-            dt = str(r["created_at"])[:10]
-            t = escape_html(str(r["text"]))
-            lines.append(f"• <code>{dt}</code>\n  <blockquote>{t}</blockquote>")
-    return "\n".join(lines), back_kb("notes")
+        return "\n".join(lines + ["Пока нет заметок."]), back_kb("notes")
+    for r in rows:
+        dt = str(r["created_at"])[:10]
+        t = escape_html(str(r["text"]))
+        lines.append(f"• <b>#{r['id']}</b> <code>{dt}</code>\n  <blockquote>{t}</blockquote>")
+    return "\n".join(lines), notes_delete_kb(rows)
+
+
+async def render_notes_search(user_id: int, query: str) -> tuple[str, InlineKeyboardMarkup]:
+    if DB is None:
+        return "Ошибка БД.", back_kb("notes")
+    cur = await DB.execute("SELECT id, text, created_at FROM notes WHERE user_id = ? ORDER BY id DESC", (user_id,))
+    rows = await cur.fetchall()
+    needle = query.strip().lower()
+    found = [r for r in rows if needle in str(r["text"]).lower()] if needle else []
+    lines = [f"🔍 <b>Результаты поиска</b>: <code>{escape_html(query)}</code>", ""]
+    if not found:
+        lines.append("Совпадений нет.")
+        return "\n".join(lines), back_kb("notes")
+    lines.append(f"Найдено: <code>{len(found)}</code>")
+    for r in found[:30]:
+        dt = str(r["created_at"])[:10]
+        t = escape_html(str(r["text"]))
+        lines.append(f"• <b>#{r['id']}</b> <code>{dt}</code>\n  <blockquote>{t}</blockquote>")
+    if len(found) > 30:
+        lines.append("Показаны первые 30 совпадений.")
+    return "\n".join(lines), notes_delete_kb(found[:30])
 
 
 async def render_remind_home() -> tuple[str, InlineKeyboardMarkup]:
@@ -563,7 +793,7 @@ async def render_remind_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         active_found = True
         run_at = str(r["run_at"])[:16].replace("T", " ")
         t = escape_html(str(r["text"]))
-        lines.append(f"• <code>{run_at} UTC</code> — <blockquote>{t}</blockquote>")
+        lines.append(f"• <code>{run_at}</code> — <blockquote>{t}</blockquote>")
     if not active_found:
         lines.append("Активных напоминаний нет.")
     return "\n".join(lines), back_kb("remind")
@@ -576,7 +806,7 @@ async def cmd_start(message: Message, state: FSMContext):
         await message.answer("Доступ запрещён.")
         return
     await state.clear()
-    text, kb = await render_home()
+    text, kb = await render_home(message.from_user.id)
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
@@ -610,6 +840,28 @@ async def cmd_notes(message: Message, state: FSMContext):
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
+@router.message(Command("find"))
+async def cmd_find(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Доступ запрещён.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    query = parts[1].strip() if len(parts) > 1 else ""
+    if not query:
+        await state.set_state(NoteStates.waiting_search)
+        prompt = await message.answer(
+            "🔍 <b>Поиск заметок</b>\nОтправь слово или <code>#тег</code> для поиска.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=back_kb("notes"),
+        )
+        await state.update_data(prompt_msg_id=prompt.message_id)
+        return
+    await state.set_state(NoteStates.waiting_search)
+    await state.update_data(note_search_query=query)
+    text, kb = await render_notes_search(message.from_user.id, query)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
 @router.message(Command("remind"))
 async def cmd_remind(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -640,9 +892,10 @@ async def on_nav(call: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     target = call.data.split("nav:", 1)[1]
+    is_home = target == "home"
 
     if target == "home":
-        text, kb = await render_home()
+        text, kb = await render_home(call.from_user.id)
     elif target == "finance":
         text, kb = await render_finance_home()
     elif target == "habits":
@@ -663,6 +916,12 @@ async def on_nav(call: CallbackQuery, state: FSMContext):
 
     try:
         await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except TelegramBadRequest:
+        if is_home:
+            await call.answer("Сводка актуальна ✅")
+        else:
+            await call.answer()
+        return
     except Exception:
         await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     await call.answer()
@@ -680,11 +939,7 @@ async def finance_add_start(call: CallbackQuery, state: FSMContext):
         "Отправь сообщение в формате:\n"
         "<code>450 кофе</code> или <code>1200 такси заметка</code>"
     )
-    try:
-        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("finance"))
-    except Exception:
-        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("finance"))
-    await call.answer()
+    await set_prompt(call, state, text, back_kb("finance"))
 
 
 @router.message(FinanceStates.waiting_amount_category)
@@ -715,6 +970,7 @@ async def finance_add_receive(message: Message, state: FSMContext):
     )
     await DB.commit()
     exp_id = cur.lastrowid
+    await cleanup_flow_messages(message, state)
 
     lines = [
         f"Сумма: {money_fmt(amount)}",
@@ -753,6 +1009,71 @@ async def finance_recent_cb(call: CallbackQuery):
     await call.answer()
 
 
+@router.callback_query(F.data == "finance:excel")
+async def finance_excel_cb(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    if DB is None:
+        await call.answer("Ошибка БД.", show_alert=True)
+        return
+    month_prefix = now_local().strftime("%Y-%m")
+    cur = await DB.execute(
+        "SELECT amount, category, note, created_at FROM expenses "
+        "WHERE user_id = ? AND substr(created_at, 1, 7) = ? ORDER BY created_at ASC, id ASC",
+        (call.from_user.id, month_prefix),
+    )
+    rows = await cur.fetchall()
+    file_bytes, filename = build_expenses_xlsx(rows, month_prefix)
+    caption = f"📥 <b>Расходы за {month_prefix}</b> • записей: <code>{len(rows)}</code>"
+    await call.message.answer_document(
+        BufferedInputFile(file_bytes, filename=filename),
+        caption=caption,
+        parse_mode=ParseMode.HTML,
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "finance:limit")
+async def finance_limit_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.set_state(FinanceStates.waiting_limit)
+    current = await get_monthly_limit(call.from_user.id)
+    text = (
+        "🎯 <b>Лимит на месяц</b>\n"
+        f"Текущий лимит: {money_fmt(current)}\n"
+        "Отправь новое число (например, <code>60000</code> или <code>60000.50</code>)."
+    )
+    await set_prompt(call, state, text, back_kb("finance"))
+
+
+@router.message(FinanceStates.waiting_limit)
+async def finance_limit_receive(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    raw = (message.text or "").strip().replace(",", ".")
+    try:
+        limit = float(raw)
+    except ValueError:
+        await message.answer("Нужно число. Пример: <code>60000</code>", parse_mode=ParseMode.HTML)
+        return
+    if limit <= 0:
+        await message.answer("Лимит должен быть больше нуля.", parse_mode=ParseMode.HTML)
+        return
+    await DB.execute(
+        "INSERT INTO settings (user_id, monthly_limit) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET monthly_limit = excluded.monthly_limit",
+        (message.from_user.id, limit),
+    )
+    await DB.commit()
+    await cleanup_flow_messages(message, state)
+    text, kb = short_card("Лимит обновлён", [f"Новый лимит: {money_fmt(limit)}"])
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    await state.clear()
+
+
 # -------------------- HABITS FLOW --------------------
 @router.callback_query(F.data == "habits:add")
 async def habits_add_start(call: CallbackQuery, state: FSMContext):
@@ -761,11 +1082,7 @@ async def habits_add_start(call: CallbackQuery, state: FSMContext):
         return
     await state.set_state(HabitStates.waiting_name)
     text = "➕ <b>Добавить привычку</b>\nОтправь название привычки одним сообщением."
-    try:
-        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("habits"))
-    except Exception:
-        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("habits"))
-    await call.answer()
+    await set_prompt(call, state, text, back_kb("habits"))
 
 
 @router.message(HabitStates.waiting_name)
@@ -781,6 +1098,7 @@ async def habits_add_receive(message: Message, state: FSMContext):
         (message.from_user.id, name, now_local_iso()),
     )
     await DB.commit()
+    await cleanup_flow_messages(message, state)
     text, kb = short_card("Привычка добавлена", [f"Название: <b>{escape_html(name)}</b>"])
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     await state.clear()
@@ -840,11 +1158,7 @@ async def notes_add_start(call: CallbackQuery, state: FSMContext):
         return
     await state.set_state(NoteStates.waiting_text)
     text = "➕ <b>Добавить заметку</b>\nОтправь текст заметки одним сообщением."
-    try:
-        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("notes"))
-    except Exception:
-        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("notes"))
-    await call.answer()
+    await set_prompt(call, state, text, back_kb("notes"))
 
 
 @router.message(NoteStates.waiting_text)
@@ -861,6 +1175,7 @@ async def notes_add_receive(message: Message, state: FSMContext):
     )
     await DB.commit()
     note_id = cur.lastrowid
+    await cleanup_flow_messages(message, state)
     text, kb = short_card(
         "Заметка сохранена",
         [f"<blockquote>{escape_html(text_note)}</blockquote>"],
@@ -871,16 +1186,69 @@ async def notes_add_receive(message: Message, state: FSMContext):
 
 
 @router.callback_query(F.data == "notes:list")
-async def notes_list_cb(call: CallbackQuery):
+async def notes_list_cb(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
         await call.answer("Нет доступа.", show_alert=True)
         return
+    await state.clear()
     text, kb = await render_notes_list(call.from_user.id)
     try:
         await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     except Exception:
         await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     await call.answer()
+
+
+@router.callback_query(F.data == "notes:search")
+async def notes_search_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.set_state(NoteStates.waiting_search)
+    text = "🔍 <b>Поиск заметок</b>\nОтправь слово или <code>#тег</code> для поиска."
+    await set_prompt(call, state, text, back_kb("notes"))
+
+
+@router.message(NoteStates.waiting_search)
+async def notes_search_receive(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    query = (message.text or "").strip()
+    if not query:
+        await message.answer("Отправь слово или <code>#тег</code>.", parse_mode=ParseMode.HTML)
+        return
+    await state.update_data(note_search_query=query)
+    await cleanup_flow_messages(message, state)
+    text, kb = await render_notes_search(message.from_user.id, query)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("note:del:"))
+async def note_delete_cb(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    try:
+        nid = int(call.data.split(":", 2)[2])
+    except (ValueError, IndexError):
+        await call.answer("Некорректный ID.", show_alert=True)
+        return
+    cur = await DB.execute("DELETE FROM notes WHERE id = ? AND user_id = ?", (nid, call.from_user.id))
+    await DB.commit()
+    if cur.rowcount == 0:
+        await call.answer("Не найдено или уже удалено.", show_alert=True)
+        return
+    await call.answer("Заметка удалена.")
+    data = await state.get_data()
+    query = data.get("note_search_query")
+    if query:
+        text, kb = await render_notes_search(call.from_user.id, str(query))
+    else:
+        text, kb = await render_notes_list(call.from_user.id)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 # -------------------- REMINDERS FLOW --------------------
@@ -895,11 +1263,7 @@ async def remind_add_start(call: CallbackQuery, state: FSMContext):
         "Отправь в формате:\n"
         "<code>напомни завтра в 10:00 позвонить маме</code>"
     )
-    try:
-        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("remind"))
-    except Exception:
-        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("remind"))
-    await call.answer()
+    await set_prompt(call, state, text, back_kb("remind"))
 
 
 @router.message(RemindStates.waiting_text_time)
@@ -933,6 +1297,7 @@ async def remind_add_receive(message: Message, state: FSMContext):
     job_id = schedule_reminder_job(rid, parsed)
     await DB.execute("UPDATE reminders SET job_id = ? WHERE id = ?", (job_id, rid))
     await DB.commit()
+    await cleanup_flow_messages(message, state)
 
     lines = [
         f"Когда: <code>{parsed.strftime('%Y-%m-%d %H:%M')}</code>",
@@ -979,7 +1344,11 @@ async def undo_cb(call: CallbackQuery):
         if cur.rowcount > 0:
             await call.answer("Расход удалён.")
             try:
-                await call.message.edit_text("↩️ <b>Расход отменён</b>", parse_mode=ParseMode.HTML)
+                await call.message.edit_text(
+                    "↩️ <b>Расход отменён</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=home_button_kb(),
+                )
             except Exception:
                 pass
         else:
@@ -990,7 +1359,11 @@ async def undo_cb(call: CallbackQuery):
         if cur.rowcount > 0:
             await call.answer("Заметка удалена.")
             try:
-                await call.message.edit_text("↩️ <b>Заметка удалена</b>", parse_mode=ParseMode.HTML)
+                await call.message.edit_text(
+                    "↩️ <b>Заметка удалена</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=home_button_kb(),
+                )
             except Exception:
                 pass
         else:
@@ -1011,7 +1384,11 @@ async def undo_cb(call: CallbackQuery):
         await DB.commit()
         await call.answer("Напоминание отменено.")
         try:
-            await call.message.edit_text("↩️ <b>Напоминание отменено</b>", parse_mode=ParseMode.HTML)
+            await call.message.edit_text(
+                "↩️ <b>Напоминание отменено</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=home_button_kb(),
+            )
         except Exception:
             pass
     else:
