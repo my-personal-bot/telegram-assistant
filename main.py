@@ -88,6 +88,58 @@ def normalize_russian_numerals(text: str) -> str:
     for word, num in RUS_NUMBER_WORDS.items():
         s = re.sub(rf"\b{re.escape(word)}\b", num, s, flags=re.IGNORECASE)
     return s
+
+
+# Match the time indication in a reminder message, e.g. "завтра в 10:00", "через 5 минут".
+# The remaining text is treated as the task itself (e.g. "позвонить").
+REMIND_TIME_RE = re.compile(
+    r"\b(?:"
+    r"(?:завтра|сегодня|послезавтра)\s+в\s+\d{1,2}:\d{2}"
+    r"|через\s+\d+(?:\s+(?:минуты?|минут|часы?|часов|час))?"
+    r"|\d{1,2}:\d{2}"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+DATEPARSER_SETTINGS = {
+    "PREFER_DATES_FROM": "future",
+    "TIMEZONE": "Europe/Samara",
+    "RETURN_AS_TIMEZONE_AWARE": True,
+}
+
+
+def parse_reminder(raw: str) -> tuple[str, datetime]:
+    """Return (task_text, run_at) from a reminder message.
+
+    Separates the time expression from the task text before calling dateparser,
+    normalizes Russian numeral words, is case-insensitive and supports 8:00 / 08:00.
+    If no time expression is found, defaults to 1 hour from now.
+    """
+    normalized = normalize_russian_numerals(raw.strip())
+    match = REMIND_TIME_RE.search(normalized)
+    if match:
+        time_part = match.group(0)
+        # task text: remove the 'напомни' prefix (any case) and the time expression
+        task_text = normalized[match.end():].strip(" ,.-") or normalized[:match.start()].strip(" ,.-")
+        task_text = re.sub(r"^напомни\b\s*", "", task_text, flags=re.IGNORECASE).strip(" ,.-")
+    else:
+        time_part = "через 1 час"
+        task_text = re.sub(r"^напомни\b\s*", "", normalized, flags=re.IGNORECASE).strip(" ,.-")
+
+    parsed = dateparser.parse(time_part, languages=["ru"], settings=DATEPARSER_SETTINGS)
+    if parsed is None:
+        # last resort: try the whole normalized message without prefix
+        cleaned = re.sub(r"^напомни\b\s*", "", normalized, flags=re.IGNORECASE)
+        parsed = dateparser.parse(cleaned, languages=["ru"], settings=DATEPARSER_SETTINGS)
+    if parsed is None:
+        raise ValueError("Не удалось распознать время")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=TZ)
+    if not task_text:
+        task_text = "Напоминание"
+    return task_text, parsed
+
+
 def is_admin(user_id: int) -> bool:
     return user_id == ADMIN_ID
 
@@ -859,30 +911,15 @@ async def remind_add_receive(message: Message, state: FSMContext):
         await message.answer("Сообщение пустое.")
         return
 
-    # Try to parse datetime from text
-    normalized = normalize_russian_numerals(raw)
-    parsed = dateparser.parse(
-        normalized,
-        settings={
-            "PREFER_DATES_FROM": "future",
-            "TIMEZONE": "Europe/Samara",
-            "RETURN_AS_TIMEZONE_AWARE": True,
-        },
-    )
-    if not parsed:
+    try:
+        reminder_text, parsed = parse_reminder(raw)
+    except ValueError:
         await message.answer(
             "Не удалось распознать дату/время. Пример:\n<code>напомни завтра в 10:00 позвонить маме</code>",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    reminder_text = raw
-    low = raw.lower()
-    if low.startswith("напомни"):
-        reminder_text = raw
-
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=TZ)
     if parsed <= now_local():
         await message.answer("Время должно быть в будущем. Попробуй ещё раз.", parse_mode=ParseMode.HTML)
         return
@@ -992,29 +1029,20 @@ async def fallback_quick_inputs(message: Message, state: FSMContext):
     text_raw = (message.text or "").strip()
 
     if text_raw.lower().startswith("напомни"):
-        normalized = normalize_russian_numerals(text_raw)
-        parsed = dateparser.parse(
-            normalized,
-            settings={
-                "PREFER_DATES_FROM": "future",
-                "TIMEZONE": "Europe/Samara",
-                "RETURN_AS_TIMEZONE_AWARE": True,
-            },
-        )
-        if not parsed:
+        try:
+            reminder_text, parsed = parse_reminder(text_raw)
+        except ValueError:
             await message.answer(
                 "Не понял время. Пример: <code>напомни завтра в 10:00 позвонить</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=TZ)
         if parsed <= now_local():
             await message.answer("Время должно быть в будущем.", parse_mode=ParseMode.HTML)
             return
         cur = await DB.execute(
             "INSERT INTO reminders (user_id, chat_id, text, run_at, job_id, is_sent, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
-            (message.from_user.id, message.chat.id, text_raw, parsed.isoformat(), "", now_local_iso()),
+            (message.from_user.id, message.chat.id, reminder_text, parsed.isoformat(), "", now_local_iso()),
         )
         await DB.commit()
         rid = cur.lastrowid
@@ -1023,7 +1051,7 @@ async def fallback_quick_inputs(message: Message, state: FSMContext):
         await DB.commit()
         lines = [
             f"Когда: <code>{parsed.strftime('%Y-%m-%d %H:%M')}</code>",
-            f"Текст: <blockquote>{escape_html(text_raw)}</blockquote>",
+            f"Текст: <blockquote>{escape_html(reminder_text)}</blockquote>",
         ]
         text, kb = short_card("Напоминание создано", lines, undo_callback=f"undo:reminder:{rid}")
         await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
