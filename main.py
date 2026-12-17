@@ -1551,12 +1551,21 @@ async def fallback_quick_inputs(message: Message, state: FSMContext):
         await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
-    # Multi-line: try batch expenses if >=2 non-empty lines
+    # Multi-line: try batch expenses if >=2 non-empty lines, or split by comma (not decimal comma)
+    candidates: list[str] = []
     non_empty_lines = [ln.strip() for ln in text_raw.splitlines() if ln.strip()]
     if len(non_empty_lines) >= 2:
+        candidates = non_empty_lines
+    else:
+        # split by comma only when followed by space + non-digit (avoid decimal like 450,50)
+        parts_by_comma = [p.strip() for p in re.split(r",\s*(?!\d)", text_raw) if p.strip()]
+        if len(parts_by_comma) >= 2:
+            candidates = parts_by_comma
+
+    if len(candidates) >= 2:
         parsed_lines: list[tuple[float, str, Optional[str], str]] = []
         all_expense = True
-        for ln in non_empty_lines:
+        for ln in candidates:
             pe = parse_expense_line(ln)
             if pe is None:
                 all_expense = False
@@ -1586,8 +1595,9 @@ async def fallback_quick_inputs(message: Message, state: FSMContext):
             )
             await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
-        else:
-            # treat whole multi-line message as a single note (as before behavior requested)
+        # if not all parsed as expenses, fall through to note/single parsing below
+        if len(non_empty_lines) >= 2:
+            # original multi-line that is not expenses -> save as note
             cur = await DB.execute(
                 "INSERT INTO notes (user_id, text, created_at) VALUES (?, ?, ?)",
                 (message.from_user.id, text_raw, now_local_iso()),
