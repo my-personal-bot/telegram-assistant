@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import io
 import logging
@@ -93,6 +94,101 @@ def normalize_russian_numerals(text: str) -> str:
     for word, num in RUS_NUMBER_WORDS.items():
         s = re.sub(rf"\b{re.escape(word)}\b", num, s, flags=re.IGNORECASE)
     return s
+
+
+def eval_math_amount(expr: str) -> Optional[float]:
+    s = (expr or "").strip().replace(",", ".")
+    if not s:
+        return None
+    try:
+        tree = ast.parse(s, mode="eval")
+    except SyntaxError:
+        return None
+
+    allowed_nodes = (
+        ast.Expression,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.Constant,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.Div,
+        ast.UAdd,
+        ast.USub,
+    )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed_nodes):
+            return None
+        if isinstance(node, ast.Constant):
+            if not isinstance(node.value, (int, float)):
+                return None
+
+    try:
+        val = eval(compile(tree, "<expr>", "eval"), {"__builtins__": {}}, {})
+    except Exception:
+        return None
+    if isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not (out == out and out not in (float("inf"), float("-inf"))):
+        return None
+    return out
+
+
+def parse_expense_line(raw: str) -> Optional[tuple[float, str, Optional[str]]]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    # number/expression at start
+    m1 = re.match(r"^\((.+?)\)\s+(.+)$", s)
+    if m1:
+        amount = eval_math_amount(m1.group(1))
+        rest = m1.group(2).strip()
+    else:
+        m1b = re.match(r"^(\d[\d\s]*[.,]?\d*|\d+(?:[.,]\d+)?)([+\-*/](?:.+))?\s+(.+)$", s)
+        # simpler: try split on first whitespace, evaluate first token if math
+        parts = s.split(maxsplit=1)
+        if len(parts) >= 2:
+            amount = eval_math_amount(parts[0])
+            rest = parts[1].strip() if amount is not None else None
+        else:
+            amount = None
+            rest = None
+    if amount is not None and rest:
+        rp = rest.split(maxsplit=1)
+        category = rp[0]
+        note = rp[1] if len(rp) > 1 else None
+        return amount, category, note
+    # number/expression at end
+    m2 = re.match(r"^(.+?)\s+\((.+?)\)$", s)
+    if m2:
+        rest_parts = m2.group(1).strip()
+        amount = eval_math_amount(m2.group(2))
+    else:
+        m2b = re.match(r"^(.+?)\s+(\d[\d\s]*[.,]?\d*(?:[+\-*/].+))$", s)
+        if m2b:
+            rest_parts = m2b.group(1).strip()
+            amount = eval_math_amount(m2b.group(2))
+        else:
+            # try last token as number
+            parts2 = s.rsplit(maxsplit=1)
+            if len(parts2) == 2:
+                amount = eval_math_amount(parts2[1])
+                rest_parts = parts2[0].strip()
+            else:
+                amount = None
+                rest_parts = None
+    if amount is not None and rest_parts:
+        rp = rest_parts.split(maxsplit=1)
+        category = rp[0]
+        note = rp[1] if len(rp) > 1 else None
+        return amount, category, note
+    return None
 
 
 # Match the time indication in a reminder message, e.g. "завтра в 10:00", "через 5 минут".
@@ -947,23 +1043,17 @@ async def finance_add_receive(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     raw = (message.text or "").strip()
-    # parse: first token amount, second category, rest note optional
-    parts = raw.split(maxsplit=2)
-    if len(parts) < 2:
+    if not raw:
+        await message.answer("Сообщение пустое.", parse_mode=ParseMode.HTML)
+        return
+    parsed_one = parse_expense_line(raw)
+    if not parsed_one:
         await message.answer(
-            "Нужно минимум: <code>сумма категория</code>. Пример: <code>450 кофе</code>",
+            "Нужно минимум: <code>сумма категория</code>. Пример: <code>450 кофе</code> или <code>1500+350 такси</code>",
             parse_mode=ParseMode.HTML,
         )
         return
-    amount_str = parts[0].replace(",", ".")
-    try:
-        amount = float(amount_str)
-    except ValueError:
-        await message.answer("Сумма должна быть числом. Пример: <code>450</code>", parse_mode=ParseMode.HTML)
-        return
-    category = parts[1]
-    note = parts[2] if len(parts) >= 3 else None
-
+    amount, category, note = parsed_one
     cur = await DB.execute(
         "INSERT INTO expenses (user_id, amount, category, note, created_at) VALUES (?, ?, ?, ?, ?)",
         (message.from_user.id, amount, category, note, now_local_iso()),
@@ -1353,6 +1443,33 @@ async def undo_cb(call: CallbackQuery):
                 pass
         else:
             await call.answer("Не найдено или уже удалено.")
+    elif kind == "expenses_batch":
+        raw_ids = sid
+        try:
+            ids = [int(x.strip()) for x in raw_ids.split(",") if x.strip()]
+        except ValueError:
+            await call.answer("Некорректный список.", show_alert=True)
+            return
+        if not ids:
+            await call.answer("Нет записей.", show_alert=True)
+            return
+        placeholders = ",".join(["?"] * len(ids))
+        params = [*ids, call.from_user.id]
+        cur = await DB.execute(
+            f"DELETE FROM expenses WHERE id IN ({placeholders}) AND user_id = ?",
+            params,
+        )
+        await DB.commit()
+        removed = cur.rowcount
+        await call.answer(f"Отменено: {removed} шт.")
+        try:
+            await call.message.edit_text(
+                f"↩️ <b>Пакет расходов отменён</b> ({removed} шт.)",
+                parse_mode=ParseMode.HTML,
+                reply_markup=home_button_kb(),
+            )
+        except Exception:
+            pass
     elif kind == "note":
         cur = await DB.execute("DELETE FROM notes WHERE id = ? AND user_id = ?", (rid, call.from_user.id))
         await DB.commit()
@@ -1434,22 +1551,61 @@ async def fallback_quick_inputs(message: Message, state: FSMContext):
         await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
-    # Quick expense: amount at start or end
-    amount = None
-    rest_parts = None
-    m1 = re.match(r"^(\d+(?:[.,]\d+)?)\s+(.+)$", text_raw)
-    if m1:
-        amount = float(m1.group(1).replace(",", "."))
-        rest_parts = m1.group(2).strip()
-    else:
-        m2 = re.match(r"^(.+?)\s+(\d+(?:[.,]\d+)?)$", text_raw)
-        if m2:
-            rest_parts = m2.group(1).strip()
-            amount = float(m2.group(2).replace(",", "."))
-    if amount is not None and rest_parts:
-        parts = rest_parts.split(maxsplit=1)
-        category = parts[0]
-        note = parts[1] if len(parts) > 1 else None
+    # Multi-line: try batch expenses if >=2 non-empty lines
+    non_empty_lines = [ln.strip() for ln in text_raw.splitlines() if ln.strip()]
+    if len(non_empty_lines) >= 2:
+        parsed_lines: list[tuple[float, str, Optional[str], str]] = []
+        all_expense = True
+        for ln in non_empty_lines:
+            pe = parse_expense_line(ln)
+            if pe is None:
+                all_expense = False
+                break
+            parsed_lines.append((pe[0], pe[1], pe[2], ln))
+        if all_expense and parsed_lines:
+            ids: list[int] = []
+            total = 0.0
+            for amount, category, note, _ln in parsed_lines:
+                cur = await DB.execute(
+                    "INSERT INTO expenses (user_id, amount, category, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (message.from_user.id, amount, category, note, now_local_iso()),
+                )
+                await DB.commit()
+                ids.append(int(cur.lastrowid))
+                total += float(amount)
+            lines_out = [f"Добавлено позиций: <code>{len(ids)}</code>", f"Итого: {money_fmt(total)}", ""]
+            for (amount, category, note, _ln), eid in zip(parsed_lines, ids):
+                cat_show = escape_html(category)
+                note_show = f' <blockquote>{escape_html(note)}</blockquote>' if note else ""
+                lines_out.append(f"• #{eid} <b>{cat_show}</b> — {money_fmt(amount)}{note_show}")
+            batch_key = ",".join(str(x) for x in ids)
+            text, kb = short_card(
+                "Расходы добавлены",
+                lines_out,
+                undo_callback=f"undo:expenses_batch:{batch_key}",
+            )
+            await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
+        else:
+            # treat whole multi-line message as a single note (as before behavior requested)
+            cur = await DB.execute(
+                "INSERT INTO notes (user_id, text, created_at) VALUES (?, ?, ?)",
+                (message.from_user.id, text_raw, now_local_iso()),
+            )
+            await DB.commit()
+            note_id = cur.lastrowid
+            text, kb = short_card(
+                "Заметка сохранена",
+                [f"<blockquote>{escape_html(text_raw)}</blockquote>"],
+                undo_callback=f"undo:note:{note_id}",
+            )
+            await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
+
+    # Single-line expense with parser
+    pe = parse_expense_line(text_raw)
+    if pe is not None:
+        amount, category, note = pe
         cur = await DB.execute(
             "INSERT INTO expenses (user_id, amount, category, note, created_at) VALUES (?, ?, ?, ?, ?)",
             (message.from_user.id, amount, category, note, now_local_iso()),
